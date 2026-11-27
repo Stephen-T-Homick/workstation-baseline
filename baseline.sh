@@ -2,12 +2,14 @@
 # workstation-baseline: security + performance baseline for an Ubuntu 24.04 laptop.
 #
 # Idempotent: every step checks current state first and skips what's already done.
-# Interactive: anything that removes software or changes exposure asks y/N first.
+# Non-interactive: it applies only safe, reversible changes. Anything that removes
+# software, changes exposure, or needs a browser/reboot is printed as a manual
+# follow-up with the exact command, never done automatically.
 #
 # Usage:
-#   ./baseline.sh            # run, prompting for the risky bits
-#   ./baseline.sh --dry-run  # print what would change, change nothing
-#   ./baseline.sh --yes      # accept defaults for prompts (removals still default to NO)
+#   ./baseline.sh               # apply the baseline
+#   ./baseline.sh --dry-run     # print what would change, change nothing
+#   ./baseline.sh --no-updates  # skip apt/snap/firmware updates (fast run)
 #
 # Run as your normal user (not root). It calls sudo itself, because a few
 # settings (power profile, GNOME) are per-user.
@@ -15,12 +17,12 @@
 set -euo pipefail
 
 DRY_RUN=0
-ASSUME_YES=0
+DO_UPDATES=1
 for arg in "$@"; do
   case "$arg" in
     --dry-run) DRY_RUN=1 ;;
-    --yes) ASSUME_YES=1 ;;
-    -h|--help) sed -n '2,15p' "$0"; exit 0 ;;
+    --no-updates) DO_UPDATES=0 ;;
+    -h|--help) sed -n '2,16p' "$0"; exit 0 ;;
     *) echo "unknown option: $arg" >&2; exit 2 ;;
   esac
 done
@@ -49,13 +51,10 @@ run() {
   [[ $DRY_RUN -eq 1 ]] || "$@"
 }
 
-# ask "question" default(y|n)
-ask() {
-  local q=$1 def=${2:-n} reply
-  if [[ $ASSUME_YES -eq 1 ]]; then [[ $def == y ]]; return; fi
-  read -r -p "  ? $q [$( [[ $def == y ]] && echo Y/n || echo y/N )] " reply
-  reply=${reply:-$def}
-  [[ $reply =~ ^[Yy] ]]
+# Record something the user should decide on, with the command to do it.
+suggest() {
+  printf '  ! %s\n' "$1"
+  REMINDERS+=("$1")
 }
 
 # Write content to a root-owned file, backing up the old one if it differs.
@@ -98,21 +97,25 @@ REMINDERS+=("Switch to 'performance' (powerprofilesctl set performance) for heav
 
 # ---------------------------------------------------------------------------
 section "2. OS, snap, and firmware updates"
-if ask "Install all pending apt + snap updates now?" y; then
+if [[ $DO_UPDATES -eq 0 ]]; then
+  ok "skipped (--no-updates)"
+else
   run sudo apt-get update
-  run sudo apt-get -y full-upgrade
-  run sudo apt-get -y autoremove --purge
+  run sudo DEBIAN_FRONTEND=noninteractive apt-get -y full-upgrade
+  run sudo DEBIAN_FRONTEND=noninteractive apt-get -y autoremove --purge
   run sudo snap refresh
   change "system packages updated"
-fi
-if command -v fwupdmgr >/dev/null && ask "Check and apply Lenovo firmware updates (may need a reboot)?" y; then
-  run sudo fwupdmgr refresh --force
-  # get-updates exits 2 when there is nothing to do
-  if [[ $DRY_RUN -eq 1 ]] || sudo fwupdmgr get-updates >/dev/null 2>&1; then
-    run sudo fwupdmgr update
-    change "firmware update run"
-  else
-    ok "no firmware updates"
+
+  # Firmware is only checked, not flashed: flashing can need a reboot and
+  # should be done on AC power at a time you choose.
+  if command -v fwupdmgr >/dev/null; then
+    run sudo fwupdmgr refresh --force || true
+    # get-updates exits 2 when there is nothing to do
+    if [[ $DRY_RUN -eq 0 ]] && sudo fwupdmgr get-updates >/dev/null 2>&1; then
+      suggest "Firmware updates available: on AC power, run 'sudo fwupdmgr update' (may reboot)."
+    else
+      ok "no firmware updates pending"
+    fi
   fi
 fi
 
@@ -121,13 +124,7 @@ section "3. Ubuntu Pro (free for personal use, up to 5 machines)"
 # Capture first: with pipefail, grep -q closing the pipe early can fail the test.
 pro_status=$(pro status 2>/dev/null || true)
 if grep -q "not attached" <<<"$pro_status"; then
-  if ask "Attach Ubuntu Pro now? (opens a browser code flow, no token typed here)" y; then
-    run sudo pro attach
-    run sudo pro enable livepatch
-    change "Ubuntu Pro attached, Livepatch enabled"
-  else
-    REMINDERS+=("Ubuntu Pro not attached: get a free token at ubuntu.com/pro, then 'sudo pro attach'.")
-  fi
+  suggest "Ubuntu Pro not attached: run 'sudo pro attach' (browser code flow), then 'sudo pro enable livepatch'."
 else
   ok "Ubuntu Pro attached"
 fi
@@ -158,12 +155,7 @@ else
   run sudo ufw --force enable
 fi
 if systemctl is-active --quiet avahi-daemon; then
-  if ask "Disable Avahi/mDNS? (breaks auto-discovery of printers/Chromecast)" n; then
-    change "disabling avahi-daemon"
-    run sudo systemctl disable --now avahi-daemon.socket avahi-daemon.service
-  else
-    ok "leaving avahi-daemon on"
-  fi
+  suggest "Avahi/mDNS is on. If you don't need printer/Chromecast discovery: 'sudo systemctl disable --now avahi-daemon.socket avahi-daemon.service'."
 fi
 
 # ---------------------------------------------------------------------------
@@ -222,14 +214,7 @@ fi
 
 # Docker: two installs (apt docker.io + snap docker) fight over the socket.
 if have_snap docker && have_deb docker.io; then
-  echo "  ! Docker is installed twice (apt docker.io AND snap docker)."
-  echo "    Removing the snap DELETES containers/images stored under the snap."
-  if ask "Remove the snap Docker and keep apt docker.io?" n; then
-    change "removing snap docker"
-    run sudo snap remove --purge docker
-  else
-    REMINDERS+=("Two Docker installs remain (apt + snap). Pick one: 'sudo snap remove --purge docker'.")
-  fi
+  suggest "Docker is installed twice (apt + snap). To keep apt: 'sudo snap remove --purge docker' (DELETES the snap's containers/images)."
 fi
 if have_deb docker.io; then
   if systemctl is-enabled --quiet docker.service 2>/dev/null; then
@@ -249,26 +234,19 @@ have_snap chromium && browsers+=("chromium (snap)")
 have_snap firefox && browsers+=("firefox (snap)")
 echo "  Installed: ${browsers[*]:-none}"
 if [[ ${#browsers[@]} -gt 1 ]]; then
-  if have_snap chromium && ask "Remove Chromium snap?" n; then
-    change "removing chromium snap"; run sudo snap remove --purge chromium
-  fi
-  if have_snap firefox && ask "Remove Firefox snap? (Ubuntu's default browser)" n; then
-    change "removing firefox snap"; run sudo snap remove --purge firefox
-  fi
-  if have_deb google-chrome-stable && ask "Remove Google Chrome?" n; then
-    change "removing google-chrome-stable"; run sudo apt-get -y purge google-chrome-stable
-  fi
+  suggest "${#browsers[@]} browsers installed. Remove the ones you don't use: 'sudo snap remove --purge chromium|firefox' or 'sudo apt-get purge google-chrome-stable'."
 fi
 REMINDERS+=("Chrome: Settings → Performance → Memory Saver ON.")
 
 # ---------------------------------------------------------------------------
 section "9. Snap cleanup"
+unused=()
 for s in telegram-desktop spotify odrive-unofficial snap-store; do
-  if have_snap "$s" && ask "Remove snap '$s'?" n; then
-    change "removing snap $s"
-    run sudo snap remove --purge "$s"
-  fi
+  have_snap "$s" && unused+=("$s")
 done
+if [[ ${#unused[@]} -gt 0 ]]; then
+  suggest "Optional snaps installed (${unused[*]}). Remove any you don't use: 'sudo snap remove --purge <name>'."
+fi
 # Old disabled snap revisions eat disk; keep only 2 per snap.
 current_retain=$(sudo snap get system refresh.retain 2>/dev/null || echo "")
 if [[ $current_retain != 2 ]]; then
